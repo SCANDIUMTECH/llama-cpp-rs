@@ -135,8 +135,10 @@ extern "C" int llama_rs_fit_params(
     uint32_t n_ctx_min,
     const void * extra,
     enum ggml_log_level log_level) {
+    // v1.0.0 takes every split's path; this C entry point keeps its one-path shape.
+    const std::vector<std::string> paths_model{std::string(path_model)};
     return static_cast<int>(common_fit_params(
-        path_model,
+        paths_model,
         mparams,
         cparams,
         tensor_split,
