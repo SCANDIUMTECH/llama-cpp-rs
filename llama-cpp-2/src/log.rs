@@ -72,6 +72,7 @@ pub(super) enum Module {
     GGML,
     LlamaCpp,
     /// Multimodal
+    #[cfg(feature = "mtmd")]
     Mtmd,
 }
 
@@ -80,6 +81,7 @@ impl Module {
         match self {
             Module::GGML => "ggml",
             Module::LlamaCpp => "llama.cpp",
+            #[cfg(feature = "mtmd")]
             Module::Mtmd => "mtmd",
         }
     }
