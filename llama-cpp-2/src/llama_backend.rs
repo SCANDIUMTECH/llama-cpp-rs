@@ -154,6 +154,17 @@ impl From<NumaStrategy> for llama_cpp_sys_2::ggml_numa_strategy {
     }
 }
 
+/// One backend for every test in this crate's test binary, as it can be initialised only once.
+#[cfg(test)]
+pub(crate) fn shared() -> &'static LlamaBackend {
+    static SHARED: std::sync::OnceLock<LlamaBackend> = std::sync::OnceLock::new();
+    SHARED.get_or_init(|| {
+        let mut backend = LlamaBackend::init().expect("the test backend");
+        backend.void_logs();
+        backend
+    })
+}
+
 /// Drops the llama backend.
 /// ```
 ///

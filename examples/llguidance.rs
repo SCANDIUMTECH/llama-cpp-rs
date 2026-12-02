@@ -5,6 +5,8 @@
 //! ```console
 //! cargo run --example llguidance --features llguidance -- <path_to_model>
 //! ```
+// The example keeps the batch API llama.cpp v1.1.0 deprecates (`LlamaBatch`, `decode`).
+#![allow(deprecated)]
 
 use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::llama_backend::LlamaBackend;

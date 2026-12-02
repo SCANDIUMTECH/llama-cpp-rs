@@ -140,6 +140,10 @@ impl<'a> LlamaBatch<'a> {
     ///
     /// Panics if `n_tokens` is greater than `i32::MAX`.
     #[must_use]
+    #[deprecated(
+        since = "0.1.162",
+        note = "llama.cpp v1.1.0 deprecates `llama_batch_init`: use `LlamaBatchExt::new`"
+    )]
     pub fn new(n_tokens: usize, n_seq_max: i32) -> Self {
         let n_tokens_i32 = i32::try_from(n_tokens).expect("cannot fit n_tokens into a i32");
         let batch = unsafe { llama_batch_init(n_tokens_i32, 0, n_seq_max) };

@@ -1,4 +1,6 @@
 //! This is an example of reranking documents for a query using llama-cpp-2.
+// The example keeps the batch API llama.cpp v1.1.0 deprecates (`LlamaBatch`, `decode`).
+#![allow(deprecated)]
 #![allow(
     clippy::cast_possible_wrap,
     clippy::cast_possible_truncation,

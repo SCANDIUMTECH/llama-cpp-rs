@@ -30,6 +30,7 @@ pub mod context;
 pub mod gguf;
 pub mod llama_backend;
 pub mod llama_batch;
+pub mod llama_batch_ext;
 #[cfg(feature = "llguidance")]
 pub(crate) mod llguidance_sampler;
 mod log;
@@ -181,6 +182,38 @@ pub enum EncodeError {
     Unknown(c_int),
 }
 
+/// Failed to process a batch with [`context::LlamaContext::process`].
+#[derive(Debug, Clone, Copy, Eq, PartialEq, thiserror::Error)]
+pub enum ProcessError {
+    /// The batch holds no token; refused before llama.cpp sees it.
+    #[error("the batch is empty")]
+    Empty,
+    /// The batch was made for another context; refused before llama.cpp sees it.
+    #[error("the batch was made for another context")]
+    OtherContext,
+    /// A decode on non-causal attention of more tokens than the context's `n_ubatch`, which
+    /// llama.cpp asserts on; refused before llama.cpp sees it.
+    #[error("{n_tokens} tokens over the micro-batch of {n_ubatch} on non-causal attention")]
+    OverMicroBatch {
+        /// The tokens the batch holds.
+        n_tokens: usize,
+        /// The context's `n_ubatch`.
+        n_ubatch: usize,
+    },
+    /// 1: no memory slot for the batch.
+    #[error("Process Error 1: NoKvCacheSlot")]
+    NoKvCacheSlot,
+    /// 2: aborted by the abort callback.
+    #[error("Process Error 2: Aborted")]
+    Aborted,
+    /// -1: llama.cpp found the batch invalid.
+    #[error("Process Error -1: invalid batch")]
+    InvalidBatch,
+    /// Any other code: a fatal error.
+    #[error("Process Error {0}: unknown")]
+    Unknown(c_int),
+}
+
 /// Fetching embeddings failed.
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
 #[error("Embeddings or logits weren't enabled")]
@@ -215,6 +248,18 @@ impl From<NonZeroI32> for DecodeError {
             1 => DecodeError::NoKvCacheSlot,
             -1 => DecodeError::NTokensZero,
             i => DecodeError::Unknown(i),
+        }
+    }
+}
+
+/// A `llama_process` error code as a [`ProcessError`].
+impl From<NonZeroI32> for ProcessError {
+    fn from(value: NonZeroI32) -> Self {
+        match value.get() {
+            1 => ProcessError::NoKvCacheSlot,
+            2 => ProcessError::Aborted,
+            -1 => ProcessError::InvalidBatch,
+            i => ProcessError::Unknown(i),
         }
     }
 }

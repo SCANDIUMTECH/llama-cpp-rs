@@ -1,4 +1,6 @@
 //! Based on the mtmd cli example from llama.cpp.
+// The example keeps the batch API llama.cpp v1.1.0 deprecates (`LlamaBatch`, `decode`).
+#![allow(deprecated)]
 
 use std::ffi::CString;
 use std::io::{self, Write};

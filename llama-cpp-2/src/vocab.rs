@@ -29,7 +29,11 @@ unsafe impl Send for LlamaVocab<'_> {}
 unsafe impl Sync for LlamaVocab<'_> {}
 
 impl<'model> LlamaVocab<'model> {
-    pub(crate) fn as_ptr(&self) -> *const llama_cpp_sys_2::llama_vocab {
+    /// The vocabulary's own `llama_vocab` pointer, for a `llama_vocab_*` call this wrapper has no
+    /// method for, such as `llama_vocab_get_attr` read as its raw bits (where [`Self::attr`]
+    /// would panic on a value it doesn't know). Non-null, and valid for as long as the model.
+    #[must_use]
+    pub fn as_ptr(&self) -> *const llama_cpp_sys_2::llama_vocab {
         self.vocab.as_ptr()
     }
 
@@ -582,6 +586,40 @@ impl TryFrom<llama_cpp_sys_2::llama_vocab_type> for VocabType {
             llama_cpp_sys_2::LLAMA_VOCAB_TYPE_BPE => Ok(VocabType::BPE),
             llama_cpp_sys_2::LLAMA_VOCAB_TYPE_SPM => Ok(VocabType::SPM),
             unknown => Err(LlamaTokenTypeFromIntError::UnknownValue(unknown)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::model::params::LlamaModelParams;
+    use crate::model::LlamaModel;
+    use crate::token::LlamaToken;
+
+    const FIXTURE: &str = "src/gguf/ggml-vocab-bert-bge.gguf";
+
+    /// `as_ptr` is the model's own vocabulary, and `llama_vocab_get_attr` read through it gives the
+    /// wrapper's attributes for every token.
+    #[test]
+    fn as_ptr_is_the_models_vocabulary_and_reads_its_attributes() {
+        let params = LlamaModelParams::default().with_vocab_only(true);
+        let model = LlamaModel::load_from_file(crate::llama_backend::shared(), FIXTURE, &params)
+            .expect("the fixture loads");
+        let vocab = model.vocab();
+        let raw: *const llama_cpp_sys_2::llama_vocab = vocab.as_ptr();
+        // SAFETY: the model is live.
+        assert_eq!(raw, unsafe {
+            llama_cpp_sys_2::llama_model_get_vocab(model.model.as_ptr())
+        });
+        assert!(vocab.n_tokens() > 0);
+        for id in 0..vocab.n_tokens() {
+            // SAFETY: `raw` is the live vocabulary and `id` one of its tokens.
+            let attr = unsafe { llama_cpp_sys_2::llama_vocab_get_attr(raw, id) };
+            assert_eq!(
+                attr & llama_cpp_sys_2::LLAMA_TOKEN_ATTR_CONTROL != 0,
+                vocab.is_control(LlamaToken(id)),
+                "token {id}"
+            );
         }
     }
 }

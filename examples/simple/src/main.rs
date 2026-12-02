@@ -1,4 +1,6 @@
 //! This is a translation of simple.cpp in llama.cpp using llama-cpp-2.
+// The example keeps the batch API llama.cpp v1.1.0 deprecates (`LlamaBatch`, `decode`).
+#![allow(deprecated)]
 #![allow(
     clippy::cast_possible_wrap,
     clippy::cast_possible_truncation,

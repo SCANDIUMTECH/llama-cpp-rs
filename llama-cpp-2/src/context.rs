@@ -5,8 +5,10 @@ use std::fmt::{Debug, Formatter};
 use std::marker::PhantomData;
 use std::num::NonZeroI32;
 use std::slice;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::llama_batch::LlamaBatch;
+use crate::llama_batch_ext::LlamaBatchExt;
 use crate::model::{LlamaLoraAdapter, LlamaModel};
 use crate::ptr::Ptr;
 use crate::sampling::LlamaSampler;
@@ -16,17 +18,28 @@ use crate::token::data_array::LlamaTokenDataArray;
 use crate::token::LlamaToken;
 use crate::{
     DecodeError, EmbeddingsError, EmbeddingsSeqError, EncodeError, LlamaLoraAdapterRemoveError,
-    LlamaLoraAdapterSetError,
+    LlamaLoraAdapterSetError, ProcessError,
 };
 
 pub mod kv_cache;
 pub mod params;
 pub mod session;
 
+/// What [`LlamaContext::process`] does with a batch (`llama_process_type`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessType {
+    /// `LLAMA_PROCESS_TYPE_ENCODE`: the batch without the context's memory, as `llama_encode`.
+    Encode,
+    /// `LLAMA_PROCESS_TYPE_DECODE`: the batch through the context's memory, as `llama_decode`.
+    Decode,
+}
+
 /// Safe wrapper around `llama_context`.
 #[allow(clippy::module_name_repetitions)]
 pub struct LlamaContext<'a> {
     pub(crate) context: Ptr<llama_cpp_sys_2::llama_context>,
+    /// This context's id, never given to another context in the process ([`Self::id`]).
+    id: u64,
     /// Backend samplers kept alive for the context's lifetime.
     _backend_samplers: Vec<(i32, LlamaSampler)>,
     /// The context internally holds a reference to the model, which can be
@@ -51,10 +64,18 @@ impl Debug for LlamaContext<'_> {
     }
 }
 
+/// The next context's id: counted up once per context made, never reused.
+static NEXT_CONTEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_context_id() -> u64 {
+    NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 impl<'model> LlamaContext<'model> {
     pub(crate) fn new(llama_context: Ptr<llama_cpp_sys_2::llama_context>) -> Self {
         Self {
             context: llama_context,
+            id: next_context_id(),
             _backend_samplers: Vec::new(),
             model: PhantomData,
             data: PhantomData,
@@ -67,14 +88,23 @@ impl<'model> LlamaContext<'model> {
     ) -> Self {
         Self {
             context: llama_context,
+            id: next_context_id(),
             _backend_samplers: backend_samplers,
             model: PhantomData,
             data: PhantomData,
         }
     }
 
+    /// This context's id: unique in the process and never reused, though a new context may be
+    /// allocated at a dropped one's address. A [`LlamaBatchExt`] is processed only by the context
+    /// whose id it holds.
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     // FIXME(madsmtm): Somehow return `LlamaModel<'_>` here?
-    fn model_ptr(&self) -> *const llama_cpp_sys_2::llama_model {
+    pub(crate) fn model_ptr(&self) -> *const llama_cpp_sys_2::llama_model {
         unsafe { llama_cpp_sys_2::llama_get_model(self.context.as_ptr()) }
     }
 
@@ -105,6 +135,10 @@ impl<'model> LlamaContext<'model> {
     /// # Panics
     ///
     /// - the returned [`std::ffi::c_int`] from llama-cpp does not fit into a i32 (this should never happen on most systems)
+    #[deprecated(
+        since = "0.1.162",
+        note = "llama.cpp v1.1.0 deprecates `llama_decode`: use `LlamaBatchExt` and `LlamaContext::process` with `ProcessType::Decode`"
+    )]
     pub fn decode(&mut self, batch: &mut LlamaBatch) -> Result<(), DecodeError> {
         let result =
             unsafe { llama_cpp_sys_2::llama_decode(self.context.as_mut_ptr(), batch.llama_batch) };
@@ -124,6 +158,10 @@ impl<'model> LlamaContext<'model> {
     /// # Panics
     ///
     /// - the returned [`std::ffi::c_int`] from llama-cpp does not fit into a i32 (this should never happen on most systems)
+    #[deprecated(
+        since = "0.1.162",
+        note = "llama.cpp v1.1.0 deprecates `llama_encode`: use `LlamaBatchExt` and `LlamaContext::process` with `ProcessType::Encode`"
+    )]
     pub fn encode(&mut self, batch: &mut LlamaBatch) -> Result<(), EncodeError> {
         let result =
             unsafe { llama_cpp_sys_2::llama_encode(self.context.as_mut_ptr(), batch.llama_batch) };
@@ -131,6 +169,57 @@ impl<'model> LlamaContext<'model> {
         match NonZeroI32::new(result) {
             None => Ok(()),
             Some(error) => Err(EncodeError::from(error)),
+        }
+    }
+
+    /// Processes `batch` with `llama_process` (llama.cpp v1.1.0's replacement for `llama_decode`
+    /// and `llama_encode`): [`ProcessType::Decode`] through the context's memory, as
+    /// `llama_decode` did, or [`ProcessType::Encode`] without it, as `llama_encode` did.
+    ///
+    /// # Errors
+    ///
+    /// Refused before llama.cpp sees it:
+    /// - [`ProcessError::OtherContext`] if `batch` was made for another context (by id, so a batch
+    ///   whose context was dropped is refused by every later one);
+    /// - [`ProcessError::Empty`] if it holds no token (llama.cpp asserts on one);
+    /// - [`ProcessError::OverMicroBatch`] for a decode on non-causal attention of more tokens than
+    ///   `n_ubatch` (llama.cpp asserts on one, `llama-context.cpp:2236`);
+    ///
+    /// and
+    /// - otherwise llama.cpp's own refusal, by its code.
+    pub fn process(
+        &mut self,
+        kind: ProcessType,
+        batch: &mut LlamaBatchExt,
+    ) -> Result<(), ProcessError> {
+        if !batch.is_for(self.id) {
+            return Err(ProcessError::OtherContext);
+        }
+        let n_tokens = batch.n_tokens();
+        if n_tokens == 0 {
+            return Err(ProcessError::Empty);
+        }
+        if kind == ProcessType::Decode {
+            // SAFETY: the context is live.
+            let causal = unsafe { llama_cpp_sys_2::llama_get_causal_attn(self.context.as_ptr()) };
+            let n_ubatch = usize::try_from(self.n_ubatch()).unwrap_or(0);
+            if !causal && n_tokens > n_ubatch {
+                return Err(ProcessError::OverMicroBatch { n_tokens, n_ubatch });
+            }
+        }
+        let kind = match kind {
+            ProcessType::Encode => llama_cpp_sys_2::LLAMA_PROCESS_TYPE_ENCODE,
+            ProcessType::Decode => llama_cpp_sys_2::LLAMA_PROCESS_TYPE_DECODE,
+        };
+        // SAFETY: the context is live, and the batch is live, non-empty, within the context's
+        // `n_batch` (and its `n_ubatch` where attention is non-causal) and made for it, so the
+        // memory pointer it holds is this context's.
+        let result = unsafe {
+            llama_cpp_sys_2::llama_process(self.context.as_mut_ptr(), kind, batch.as_mut_ptr())
+        };
+        match NonZeroI32::new(result) {
+            None => Ok(()),
+            Some(error) => Err(ProcessError::from(error)),
         }
     }
 
